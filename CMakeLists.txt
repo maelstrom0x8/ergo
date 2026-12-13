@@ -1,22 +1,54 @@
-cmake_minimum_required(VERSION 3.20)
-project(ergo LANGUAGES C)
+cmake_minimum_required(VERSION 3.25)
 
-set(CMAKE_C_STANDARD 17)
-set(CMAKE_C_STANDARD_REQUIRED YES)
-set(CMAKE_COLOR_DIAGNOSTICS YES)
+project(ergo
+    VERSION 0.1.0
+    DESCRIPTION "A Linux shell with terminal and graphical frontends"
+    LANGUAGES CXX
+)
 
-FILE(GLOB ERGO_SOURCES src/command.c src/main.c src/ergo.c src/util.c src/alias.c)
-
-add_executable(ergo)
-
-target_sources(ergo PUBLIC ${ERGO_SOURCES})
-target_include_directories(ergo PUBLIC ${CMAKE_CURRENT_LIST_DIR}/src)
-
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")  
-  target_compile_options(ergo PUBLIC -fsanitize=address)
-  target_link_options(ergo PUBLIC -fsanitize=address)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "Ergo currently supports Linux only.")
 endif()
 
-set_target_properties(ergo PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(ERGO_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(ERGO_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+add_executable(ergo
+    src/main.cpp
 )
+
+set_target_properties(ergo PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(ergo PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wconversion
+        -Wsign-conversion
+        -Wshadow
+    )
+
+    if(ERGO_WARNINGS_AS_ERRORS)
+        target_compile_options(ergo PRIVATE -Werror)
+    endif()
+
+    if(ERGO_ENABLE_SANITIZERS)
+        target_compile_options(ergo PRIVATE
+            -fsanitize=address,undefined
+            -fno-omit-frame-pointer
+        )
+        target_link_options(ergo PRIVATE
+            -fsanitize=address,undefined
+        )
+    endif()
+elseif(ERGO_ENABLE_SANITIZERS)
+    message(FATAL_ERROR "ERGO_ENABLE_SANITIZERS currently requires GCC or Clang.")
+endif()
