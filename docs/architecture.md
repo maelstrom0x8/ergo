@@ -1,255 +1,191 @@
 # Ergo architecture
 
-## 1. Product constraints
+## 1. Scope
 
-- Linux is the only supported operating system.
-- Ergo has two frontends: a conventional terminal frontend and a graphical frontend.
-- The shell language targets POSIX.1-2024 semantics as a major compatibility objective.
-- The initial language implementation is an interpreter.
-- The graphical frontend is intended to use Vulkan.
-- The terminal and graphical frontends must share one language runtime and one execution model.
+Ergo is a Linux shell with two ways to interact with the same shell:
 
-The POSIX target applies to shell-language semantics. It does not imply that Ergo reimplements
-the POSIX utility suite. External utilities remain external programs.
+- The conventional interface reads and writes through the user's controlling terminal.
+- The graphical interface provides a windowed workspace and terminal views.
 
-Bash and Zsh extensions are outside the baseline unless explicitly adopted and documented.
-Linux-specific behaviour must be identified as an extension rather than silently changing
-the POSIX baseline.
+Both interfaces use the same parser, shell state, evaluator, builtins and process execution code. The graphical interface is not a second shell implementation.
 
-## 2. Architectural rules
+The language target is POSIX.1-2024 shell semantics. External utilities remain external processes; Ergo is not intended to reimplement the POSIX utility suite. Bash and Zsh extensions are excluded unless deliberately added and documented.
 
-1. **Language semantics are independent of presentation.** Parsing and evaluation cannot
-   depend on whether input came from a terminal or a graphical window.
-2. **The evaluator does not own operating-system process primitives.** It requests work
-   through the execution interface.
-3. **The renderer does not own shell state.** It consumes session events and presentation
-   data; it never interprets shell syntax or launches commands.
-4. **The execution runtime is frontend-independent.** It supports interactive sessions,
-   scripts, command strings and headless tests.
-5. **Linux-specific operations stay behind platform interfaces.** Process creation,
-   descriptors, signals, PTYs and event notification are not scattered through the language
-   implementation.
-6. **Ownership is explicit.** C++ resources use RAII; file descriptors are move-only owned
-   resources unless explicitly borrowed or duplicated.
-7. **Correctness precedes optimization.** Arenas, caches, pools and concurrency are introduced
-   only with defined lifetimes and measurements.
-8. **No dependency is added merely for a future subsystem.** Vulkan, windowing, font, shaping
-   and test dependencies are introduced when the corresponding subsystem is implemented.
+The initial implementation is an interpreter. C++20 is the language baseline.
 
-## 3. Intended dependency direction
+## 2. Names follow the shell's actual concepts
+
+The source tree uses terms already established in shell implementations and operating-system interfaces. It does not introduce generic containers such as `frontend`, `platform`, `session` or `renderer` when a more precise name exists.
+
+| Name | Responsibility |
+|---|---|
+| `ast` | Shell syntax tree node types and source locations. |
+| `parse` | Token recognition, grammar and syntax diagnostics. |
+| `expand` | Parameter, command, arithmetic, field-splitting and pathname expansion. |
+| `eval` | Shell control flow and evaluation of syntax trees. |
+| `env` | Variables, exported attributes, functions, positional parameters, options, traps and shell environment state. |
+| `builtins` | Special and regular built-in commands. |
+| `exec` | Command lookup, redirections, pipelines and execution setup. |
+| `proc` | Child processes, process groups, job control, wait status and reaping. |
+| `complete` | Command, option, variable and pathname completion. |
+| `history` | Interactive command history and persistence. |
+| `input` | Key and input-event decoding. |
+| `reader` | Interactive command-line editing, prompts and input modes. |
+| `screen` | Updating the command editor display in a conventional terminal. |
+| `tty` | Controlling-terminal operations, termios, terminal size and PTY creation. |
+| `terminal` | Terminal-emulator state for programs running inside a graphical terminal view. |
+| `gui` | Window, workspace, panes and graphical interaction. |
+| `gpu` | Graphics resource management and drawing. `gpu/vulkan` contains the Vulkan implementation. |
+
+These names identify code ownership. They do not require one library or CMake target per directory.
+
+## 3. Source organisation
+
+The intended layout is:
 
 ```text
-Terminal frontend ─┐
-                   ├──> Session / interaction API
-Graphical frontend ┘              |
-                                  v
-                         Shell language runtime
-                         lexer -> parser -> AST
-                                  |
-                         expansion / evaluator
-                                  |
-                                  v
-                           Execution API
-                                  |
-                         Process and job runtime
-                                  |
-                                  v
-                           Linux platform layer
-
-Graphical frontend -> terminal emulator / PTY -> Linux platform layer
-Graphical frontend -> Vulkan renderer
-Terminal frontend  -> terminal I/O backend
-Headless frontend  -> test and script harness
+ergo/
+├── CMakeLists.txt
+├── cmake/                 # CMake helpers when they are needed
+├── docs/
+├── examples/
+├── src/
+│   ├── main.cpp           # composition root and process entry point
+│   ├── ast/
+│   ├── parse/
+│   ├── expand/
+│   ├── eval/
+│   ├── env/
+│   ├── builtins/
+│   ├── exec/
+│   ├── proc/
+│   ├── complete/
+│   ├── history/
+│   ├── input/
+│   ├── reader/
+│   ├── screen/
+│   ├── tty/
+│   ├── terminal/
+│   ├── gui/
+│   └── gpu/
+│       └── vulkan/
+├── test/
+│   ├── parse/
+│   ├── expand/
+│   ├── builtins/
+│   ├── exec/
+│   ├── proc/
+│   ├── terminal/
+│   ├── integration/
+│   └── posix/
+└── benchmark/
 ```
 
-The diagram describes dependency direction, not mandatory process or thread boundaries.
-The first implementation should be a modular executable. Separate libraries or processes
-are justified only when an actual interface or deployment requirement needs them.
+Directories are created when code is added, not as empty placeholders. There is no public `include/` tree because Ergo is currently an executable, not a library with a supported external API.
 
-## 4. Planned subsystem responsibilities
+The first build remains one executable. Source directories are not automatically turned into separate libraries. A CMake target boundary is introduced when it gives a useful compile boundary, independent test seam, reusable component or ownership boundary.
 
-### Application
+## 4. Shell execution
 
-Composition root. Parses process-level options, selects the frontend, constructs dependencies
-and controls shutdown. It should contain no shell-language semantics.
+The shell path is deliberately conventional:
 
-### Session
+1. `reader` obtains a complete command input line. Script and command-string input can bypass the interactive reader.
+2. `parse` recognises shell tokens and builds an `ast`. Quoting and source positions must survive parsing.
+3. `eval` interprets the syntax tree. It asks `expand` to perform expansions in the correct syntactic context.
+4. `eval` dispatches builtins from `builtins` or requests external command execution from `exec`.
+5. `exec` prepares redirections, pipelines and command search. `proc` creates and tracks child processes and shell jobs.
+6. `env` holds the state that must persist between commands. Special builtins execute in the current shell environment when POSIX requires it.
 
-Owns one shell session's persistent state and coordinates input, evaluation, jobs, history
-and notifications. A session is the isolation boundary for variables, functions, options,
-working directory and job records.
+Expansion produces data, not new shell grammar. Text produced by parameter expansion is not reparsed as syntax unless a specific shell construct requires that behaviour.
 
-### Language
+Pipeline construction and process launch are distinct. `exec` owns the execution plan; `proc` owns child lifecycle, process groups, job state and collection of exit or signal status.
 
-- **Lexer:** recognises shell tokens and operators while preserving quoting information.
-- **Parser:** builds syntax trees and reports source locations. It does not expand variables
-  or execute commands.
-- **AST:** represents grammatical constructs rather than flattened argument strings.
-- **Expansion:** implements context-sensitive POSIX expansion and quote handling.
-- **Evaluator:** interprets AST nodes and manages shell control flow.
-- **State:** owns variables, functions, positional parameters, options and traps.
+## 5. Terminal and graphical code
 
-Expansion must preserve the distinction between syntax and data. Expanded text is not reparsed
-as shell syntax unless a language construct explicitly requires evaluation.
+The two terminal concepts are separate:
 
-### Execution
+- `tty` manages the shell's relationship with the controlling terminal: foreground process groups, terminal modes, terminal size and PTYs.
+- `terminal` implements the terminal protocol and screen state needed to display interactive child programs in a graphical terminal view.
 
-Owns command resolution, builtin dispatch, execution plans, redirections, pipelines, process
-groups, jobs, exit statuses and child lifecycle. Builtins that affect the current shell state
-must execute in the correct shell environment.
+The conventional interface uses `input`, `reader`, `screen` and `tty`. It relies on the host terminal to interpret the output of external programs.
 
-### Linux platform
+The graphical interface uses `gui` for windows and workspace interaction. Its terminal views consume `terminal` state and are drawn by `gpu`. The shell's environment and execution semantics remain outside the GUI.
 
-Contains narrow wrappers for process creation, waiting, signals, file descriptors, filesystem
-operations, PTYs, terminal control and event notification. Platform wrappers report system
-errors without deciding shell-language policy.
+Linux system calls live with the code that owns the operation. Process and job-control calls belong with `proc`; terminal and PTY calls belong with `tty`. Linux is the only supported platform, so a generic operating-system abstraction layer is not justified. Shared low-level code can be extracted later if more than one subsystem genuinely needs it.
 
-### Terminal
+## 6. Ownership and execution model
 
-Owns terminal protocol state, PTY integration and terminal-emulator behaviour. The graphical
-frontend must support terminal applications that expect cursor addressing, control sequences,
-alternate screens, input modes and resize notifications.
+- The shell environment has one logical owner while a command is evaluated.
+- AST and source buffers remain alive through evaluation and diagnostics that refer to them.
+- Expansion scratch data is scoped to an evaluation.
+- File descriptors have one owning RAII wrapper. Borrowing, duplication and transfer are explicit.
+- A process record remains alive until its status is collected and all observers release it.
+- PTY buffers are bounded. Backpressure or an explicit spill policy is required.
+- GPU resources are owned by `gpu` and are not exposed as shell-state objects.
 
-### Frontends
-
-- **Terminal frontend:** conventional terminal input and output.
-- **Graphical frontend:** window, input, workspace and graphical terminal presentation.
-- **Headless frontend:** non-interactive execution and deterministic tests.
-
-Frontends translate user interaction into session requests and render session events. They do
-not duplicate evaluator or process-manager logic.
-
-### Renderer
-
-The graphical renderer owns Vulkan objects, GPU resources, frame scheduling and presentation.
-CPU-side terminal and session state remains authoritative. Renderer failure must not corrupt
-shell state or make non-graphical execution unavailable.
-
-## 5. Ownership and lifetime rules
-
-- Input storage lives through parsing.
-- An AST lives through evaluation and any diagnostics that reference its source.
-- Expansion scratch storage is scoped to the evaluation that creates it.
-- Session state outlives individual commands.
-- Process specifications live until launch setup has consumed or copied their data.
-- Every owned file descriptor has one owner and closes exactly once.
-- A process/job record remains valid until child state has been collected and observers release it.
-- Vulkan resources are owned only by the renderer and are retired after GPU use completes.
-
-Use value types and unique ownership by default. Shared ownership requires a documented reason.
-Borrowed references must not outlive their owner. Avoid global mutable state.
-
-## 6. Concurrency model
-
-The shell session has one logical owner for mutable shell state. Process I/O and terminal events
-are delivered through an event loop. The graphical renderer may run on its own thread and owns
-its Vulkan state.
-
-Cross-thread communication uses typed messages. The session state is not directly mutated by
-the renderer or I/O thread. Output buffering is bounded and applies backpressure or a defined
-spill policy; it must not grow without limit.
-
-Do not create a general thread pool by default. Add workers only for measured CPU-bound work
-that can be isolated from shell-state mutation.
+The initial implementation is synchronous at the language level. Process I/O and child-state collection can use an event loop. A separate render thread is allowed when the GUI is implemented. No general thread pool, shared mutable shell state or speculative allocator framework is required at bootstrap.
 
 ## 7. Failure boundaries
 
-- Syntax and expansion failures are language results, not application crashes.
-- A failed command launch rolls back descriptors and partial job state.
-- A failed pipeline launch terminates/reaps already-started children according to the execution
-  policy and closes all resources.
-- Child exit, signal termination and stop/continue events are distinct process outcomes.
-- Renderer or Vulkan initialization failure must leave terminal/headless execution available.
-- PTY failure is scoped to the affected terminal session where possible.
-- System-call failures preserve the originating errno for diagnostics.
-- Internal invariant violations are surfaced explicitly; release code must not rely on assertions
-  to validate user input or system-call results.
+- Syntax and expansion errors are shell evaluation results, not process crashes.
+- A failed launch must close descriptors already allocated and reap any children already started.
+- Pipeline setup must not leave half-registered jobs or leaked pipe ends.
+- Child exit, signal termination, and stop/continue transitions remain distinguishable.
+- Terminal-mode changes must be restored when foreground execution ends or the shell exits.
+- A GUI or Vulkan failure must not invalidate shell state or prevent the conventional interface from running.
+- System-call failures retain their originating error for diagnostics.
 
-## 8. Planned repository organisation
+## 8. Dependencies and CMake
 
-Directories are added when they contain real code or documentation. Empty placeholder trees
-are not maintained.
+CMake follows the useful part of Ashura's approach: dependencies are declared centrally, revisions are pinned, and optional subsystems have explicit build switches. The default bootstrap build remains small and does not download graphics or test libraries.
 
-```text
-src/
-  app/
-  session/
-  language/
-    lexer/
-    parser/
-    ast/
-    expansion/
-    evaluator/
-    state/
-  execution/
-    builtins/
-    commands/
-    pipelines/
-    redirections/
-    jobs/
-  platform/
-    linux/
-  terminal/
-  frontend/
-    terminal/
-    graphical/
-    headless/
-  renderer/
-    vulkan/
+| Dependency | Use | Acquisition |
+|---|---|---|
+| SDL3 3.4.22 | Window creation, input and Vulkan surface integration. | CMake FetchContent, pinned commit. |
+| Vulkan | Vulkan headers and loader matching the host driver stack. | System Vulkan development package, discovered with `find_package(Vulkan)`. |
+| Vulkan Memory Allocator 3.5.0 | Vulkan allocation management. | CMake FetchContent, pinned commit. |
+| FreeType 2.14.1 | Font loading and glyph rasterisation. | CMake FetchContent, pinned commit. |
+| HarfBuzz 15.2.0 | Unicode text shaping. | CMake FetchContent, pinned commit. |
+| GoogleTest 1.18.0 | Unit and integration tests. | CMake FetchContent, pinned commit. |
+| Google Benchmark 1.10.0 | Microbenchmarks and performance regression workloads. | CMake FetchContent, pinned commit. |
+| Threads | Native threading support. | CMake `find_package(Threads)`. |
 
-tests/
-  unit/
-  conformance/
-  integration/
-  pty/
-  terminal/
-  renderer/
-  fuzz/
+The FetchContent revisions are immutable commit IDs; the corresponding upstream release tags are recorded in `CMakeLists.txt`. Vulkan is intentionally supplied by the host system rather than vendored: the loader and installed driver stack must agree.
 
-benchmarks/
-docs/
-```
+Build switches:
 
-This is a responsibility map, not a mandate to create a library for every directory. Keep the
-initial build graph simple. Split targets when compile boundaries, ownership or test isolation
-benefit from it.
+- `ERGO_ENABLE_GUI_DEPS=ON` configures the SDL3/Vulkan/font dependency targets.
+- `ERGO_BUILD_TESTS=ON` fetches GoogleTest and enables CTest.
+- `ERGO_BUILD_BENCHMARKS=ON` fetches Google Benchmark.
 
-## 9. Build and dependency policy
+Those switches prepare dependency targets. The GUI, test and benchmark source targets will be added when their source code exists. They are not represented by empty targets or placeholder classes.
 
-- C++20 is the initial language baseline.
-- CMake target properties and target-scoped compile options are preferred over global flags.
-- The core executable must build without Vulkan, windowing, font or terminal-emulator
-  dependencies.
-- Optional subsystems are controlled by explicit CMake options.
-- Third-party dependencies are pinned and documented when introduced.
-- Dependency acquisition must not occur implicitly in the default core build.
-- Compiler warnings are enabled for project code; warnings-as-errors is an opt-in CI/developer
-  setting until supported toolchains are fixed and tested.
+HarfBuzz's upstream CMake build is community-maintained rather than its primary Meson build. This is a known integration risk to verify in the GUI dependency build before relying on it.
 
-## 10. Testing and performance policy
+No shell parser, AST, evaluator or expansion library is used: those components implement Ergo's chosen POSIX shell semantics. A terminal-emulation dependency will be selected only after the required terminal protocol coverage and licensing/build constraints are evaluated.
 
-Each subsystem receives tests at its public contract. Language tests are organised by POSIX
-language feature. Execution tests cover process lifecycle, environment, redirection, pipelines
-and job control. PTY and renderer tests remain separate from language conformance tests.
+## 9. Tests and performance
 
-Differential tests may compare Ergo with reference shells, but the POSIX specification is
-normative where implementations differ or where POSIX permits implementation variation.
+Tests follow the subsystem names and verify observable shell behaviour:
 
-Benchmarks are separate from correctness tests. Track startup, parse/evaluation overhead,
-builtin dispatch, process launch, pipeline throughput, memory, descriptor stability and
-graphical frame/input latency. Record hardware, compiler, build type and workload with results.
+- Parser tests cover token recognition, grammar, quoting and source diagnostics.
+- Expansion tests cover context-sensitive expansion and field generation.
+- Builtin tests distinguish special from regular builtins and verify state changes.
+- Execution tests cover command search, redirections and pipelines.
+- Process tests cover process groups, job control, signals, status and child cleanup.
+- Terminal tests cover control sequences, screen state, input modes and resize.
+- POSIX tests are organised by the relevant shell-language requirements.
+- Integration tests compare stdout, stderr, status, environment, working directory and filesystem effects.
 
-## 11. Reference projects and adopted lessons
+Differential tests may use `dash` and other shells as comparison points. POSIX.1-2024 remains normative where implementations disagree or where the standard allows variation.
 
-- [RapidJSON](https://github.com/Tencent/rapidjson): cohesive components, explicit build options,
-  self-contained core, and separate unit/performance test targets.
-- [DuckDB](https://github.com/duckdb/duckdb): clear subsystem organisation, behaviour-focused
-  tests, maintained benchmarks and disciplined contribution/build practices.
-- [Ashura](https://github.com/lamarrr/ashura): explicit graphics-engine subsystem boundaries.
-  Its broad dependency graph is not appropriate for Ergo's bootstrap.
-- [fish-shell](https://github.com/fish-shell/fish-shell): practical separation of syntax trees,
-  environment, builtins, terminal interaction, tests and benchmarks. Fish language semantics
-  are not the POSIX compatibility target.
+Benchmarks are separate from correctness tests. Measure startup, tokenisation/parsing, expansion, builtin dispatch, process launch, pipeline throughput, memory use, descriptor stability and GUI input-to-display latency. Every result records the machine, compiler, build type and workload.
 
-These are architectural references, not source-code templates. Ergo should adopt practices
-that solve its own constraints and avoid copying scale or dependencies that it does not need.
+## 10. Reference projects
+
+- [RapidJSON](https://github.com/Tencent/rapidjson): separate public headers, private implementation, tests, examples and documentation. Ergo does not copy its header-only distribution model.
+- [DuckDB](https://github.com/duckdb/duckdb): subsystem-oriented source organisation, domain-oriented tests and separate benchmarks. Ergo borrows the explicit source/test/benchmark separation without copying DuckDB's scale or extension system.
+- [Ashura](https://github.com/lamarrr/ashura): explicit graphics and GPU boundaries, central dependency declarations, pinned revisions and feature switches. Ergo uses the dependency-management pattern but keeps its default build much smaller.
+- [fish](https://github.com/fish-shell/fish-shell): concrete shell vocabulary such as `ast`, `builtins`, `env`, `exec`, `expand`, `proc`, `reader`, `screen` and `terminal`. Fish's language semantics are not Ergo's POSIX target.
+
+The goal is not to imitate any one repository. It is to use names and boundaries that correspond to code people will actually find in Ergo.
